@@ -47,10 +47,12 @@ classifiers = [
 dependencies = [
   "jax>=0.6.0",
   "klujax>=0.4.1",
+  "manifold3d>=3.0.0",
   "matplotlib>=3.0.0",
   "numpy>=2.2.0",
   "orjson>=3.0.0",
   "pydantic>=2.10.0",
+  "pyglet<2",
   "pyyaml>=6.0.2",
   "sax>=0.16.12",
   "shapely>=2.1.0",

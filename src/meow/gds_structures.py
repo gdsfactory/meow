@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import sys
-from typing import Any, TypeAlias
+from itertools import pairwise
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import numpy as np
 import shapely.geometry as sg
+from manifold3d import CrossSection, Error, Manifold, OpType
 from pydantic import Field
-from shapely import make_valid, unary_union
+from shapely import make_valid, orient_polygons, unary_union
 
 from meow.arrays import FloatArray2D
 from meow.base_model import BaseModel
-from meow.geometries import Prism
+from meow.geometries import Polyhedron, Prism
 from meow.materials import Material
 from meow.structures import Structure3D
+
+if TYPE_CHECKING:
+    from gdsfactory import Component
+    from gdsfactory.technology import LayerLevel, LayerStack
 
 # A polygon can reach an extrusion rule either as raw (N, 2) vertices or as an
 # already-built shapely polygon. The latter is what `extrude_gdsf_component`
@@ -24,8 +30,6 @@ PolygonInput: TypeAlias = FloatArray2D | sg.Polygon
 
 PolygonsInput: TypeAlias = PolygonInput | list[PolygonInput]
 """One polygon or a list of them."""
-
-# TODO: Maybe it makes more sense to use native GDSFactory tooling for this
 
 
 class GdsExtrusionRule(BaseModel):
@@ -233,6 +237,219 @@ def extrude_gdsf_component(
         for extrusion in extrusions[layer]:
             structures.extend(extrusion(polygon_points))
     return structures
+
+
+def extrude_gdsf_layer_stack(
+    component: Component,
+    layer_stack: LayerStack,
+    materials: dict[str, Material],
+) -> list[Structure3D]:
+    """Extrude a gdsfactory 8+ LayerStack using its nominal process geometry.
+
+    Each level resolves its own logical or derived layer through gdsfactory.
+    Background levels use the component bounding box minus their exclusions.
+    Coordinates follow MEOW's GDS convention: layout (x, y) maps to MEOW
+    (z, x), and stack height maps to MEOW y.
+
+    A level's explicit `z_to_bias` offsets are added to the angled sidewall.
+    Profile offsets are interpolated linearly and include any scalar `bias`.
+    A two-value `bias` applies a fixed KLayout sizing in layout x and y.
+    Rounded offsets use a 64-sided approximation to a circular buffer.
+
+    Levels with no material name or zero thickness are skipped. Every
+    populated physical level must have an entry in `materials`.
+    """
+    if _get_major_gdsfactory_version() < 8:
+        msg = "LayerStack extrusion requires gdsfactory 8 or newer."
+        raise RuntimeError(msg)
+
+    from gdsfactory.technology import DerivedLayer, LogicalLayer
+    from klayout.db import Region
+
+    structures = []
+    dbu = component.layout().dbu
+    for name, level in layer_stack.layers.items():
+        if level.thickness < 0:
+            msg = f"LayerStack level {name!r} has negative thickness."
+            raise ValueError(msg)
+        if level.material is None or level.thickness == 0:
+            continue
+        source = level.layer
+
+        # gdsfactory 8 does not have background field in LayerLevel
+        if getattr(level, "background", False):
+            # background LayerLevels don't use the layer field, just the component
+            # bounding box minus exclusions
+            region = Region(component.kdb_cell.bbox())
+            for layer in level.background_exclude_layers:
+                region -= LogicalLayer(layer=layer).get_shapes(component)
+        else:
+            if not isinstance(source, (LogicalLayer, DerivedLayer)):
+                source = LogicalLayer(layer=source)
+            region = source.get_shapes(component)
+        bias = level.bias
+        if isinstance(bias, tuple):
+            # if bias is specified separately as (dx, dy), apply bias to 2D region
+            # before extruding. If it's a single bias number, it will be applied later
+            # in _layer_profile.
+            dx, dy = (round(value / dbu) for value in bias)
+            region = region.sized(dx, dy, 2)
+        polygons = [
+            _polygon_to_shapely(polygon, dbu) for polygon in region.each_merged()
+        ]
+        if not polygons:
+            continue
+        if level.material not in materials:
+            msg = f"LayerStack level {name!r} requires material {level.material!r}."
+            raise KeyError(msg)
+        profile = _layer_profile(level, name)
+        geometry = _extrude_layer_profile(polygons, profile)
+        if geometry is not None:
+            structures.append(
+                Structure3D(
+                    material=materials[level.material],
+                    geometry=geometry,
+                    mesh_order=level.mesh_order,
+                )
+            )
+    return structures
+
+
+def _layer_profile(level: LayerLevel, name: str) -> list[tuple[float, float]]:
+    """Return the sidewall profile as (stack height, lateral offset) pairs.
+
+    Add any `z_to_bias` offsets to the angle-derived profile, extending the
+    nearest bias offsets to missing endpoints. Add scalar `bias` uniformly
+    at every height. Return the pairs in order of increasing stack height.
+    """
+    angle = level.sidewall_angle
+    if not -90 < angle < 90:
+        msg = (
+            f"LayerStack level {name!r} requires a sidewall angle "
+            "between -90 and 90 degrees."
+        )
+        raise ValueError(msg)
+    if level.z_to_bias is None:
+        fractions = np.array([0.0, 1.0])
+        offsets = np.zeros(2)
+    else:
+        fractions = np.asarray(level.z_to_bias[0])
+        offsets = np.asarray(level.z_to_bias[1])
+        if (
+            len(fractions) != len(offsets)
+            or not len(fractions)
+            or not np.all((0 <= fractions) & (fractions <= 1))
+            or np.any(np.diff(fractions) < 0)
+        ):
+            msg = (
+                f"LayerStack level {name!r} requires matching z_to_bias arrays "
+                "with ordered fractions in [0, 1]."
+            )
+            raise ValueError(msg)
+        if fractions[0] > 0:
+            fractions = np.concatenate(([0.0], fractions))
+            offsets = np.concatenate(([offsets[0]], offsets))
+        if fractions[-1] < 1:
+            fractions = np.concatenate((fractions, [1.0]))
+            offsets = np.concatenate((offsets, [offsets[-1]]))
+
+    # slope gets - sign because positive angle means structure becomes narrower towards
+    # the top of the layer.
+    slope = -level.thickness * np.tan(np.deg2rad(angle))
+    offsets = offsets + (fractions - level.width_to_z) * slope
+    if isinstance(level.bias, (int, float)):
+        offsets = offsets + level.bias
+    heights = level.zmin + level.thickness * fractions
+    if not (np.isfinite(heights).all() and np.isfinite(offsets).all()):
+        msg = f"LayerStack level {name!r} requires finite heights and bias values."
+        raise ValueError(msg)
+    return list(zip(heights.tolist(), offsets.tolist(), strict=True))
+
+
+def _extrude_layer_profile(
+    polygons: list[sg.Polygon], profile: list[tuple[float, float]]
+) -> Polyhedron | None:
+    """Build a watertight polyhedron from layout polygons and a sidewall profile.
+
+    Build one solid per interval between profile points, splitting intervals
+    where the offset changes sign so each solid uses either growth or erosion.
+    Union the solids and map layout x, layout y, and stack height to MEOW z,
+    x, and y, respectively. Return None if the resulting solid is empty.
+    """
+    origin = np.min([polygon.bounds[:2] for polygon in polygons], axis=0)
+    rings = []
+    for polygon in polygons:
+        oriented = orient_polygons(polygon)
+        rings.extend(
+            np.asarray(ring.coords)[:-1] - origin
+            for ring in (oriented.exterior, *oriented.interiors)
+        )
+    footprint = CrossSection(rings)
+    slabs = []
+    for start, end in pairwise(profile):
+        bottom, lower = start
+        top, upper = end
+        if bottom == top:
+            continue
+        if lower * upper < 0:
+            zero = (bottom + (top - bottom) * lower / (lower - upper), 0.0)
+            slabs.append(_profile_slab(footprint, rings, start, zero))
+            slabs.append(_profile_slab(footprint, rings, zero, end))
+        else:
+            slabs.append(_profile_slab(footprint, rings, start, end))
+
+    solid = Manifold.batch_boolean(slabs, OpType.Add)
+    if solid.status() != Error.NoError:
+        msg = f"LayerStack mesh construction failed: {solid.status()}."
+        raise ValueError(msg)
+    if solid.is_empty():
+        return None
+    mesh = solid.to_mesh64()
+    points = mesh.vert_properties[:, :3].astype(np.float64)
+    points[:, :2] += origin
+    return Polyhedron(
+        vertices=points[:, [1, 2, 0]], faces=mesh.tri_verts.astype(np.int64)
+    )
+
+
+def _profile_slab(
+    footprint: CrossSection,
+    rings: list[np.ndarray],
+    start_knot: tuple[float, float],
+    end_knot: tuple[float, float],
+) -> Manifold:
+    """Extrude a footprint between two (height, offset) profile points.
+
+    Enclose each boundary edge in a swept volume whose radius varies linearly
+    with height. Add these volumes to grow the footprint or subtract them to
+    erode it. The offsets must have the same sign unless one is zero.
+    """
+    bottom, lower = start_knot
+    top, upper = end_knot
+    base = footprint.extrude(top - bottom).translate((0, 0, bottom))
+    if lower == upper == 0:
+        return base
+
+    # An offset is the footprint plus (or minus) a tube around its boundary.
+    # The convex hull of the endpoint capsules sweeps each edge continuously
+    # between the two radii. Booleans handle pinches, merges and closing holes.
+    angles = np.arange(64) * (2 * np.pi / 64)
+    circle = np.column_stack((np.cos(angles), np.sin(angles)))
+    tubes = []
+    for ring in rings:
+        for start, end in zip(ring, np.roll(ring, -1, axis=0), strict=True):
+            centers = np.array([start, end])[:, None, :]
+            low = (centers + abs(lower) * circle).reshape(-1, 2)
+            high = (centers + abs(upper) * circle).reshape(-1, 2)
+            points = np.vstack(
+                (
+                    np.column_stack((low, np.full(len(low), bottom))),
+                    np.column_stack((high, np.full(len(high), top))),
+                )
+            )
+            tubes.append(Manifold.hull_points(points))
+    operation = OpType.Subtract if min(lower, upper) < 0 else OpType.Add
+    return Manifold.batch_boolean([base, *tubes], operation)
 
 
 def extrude_gdspy_cell(

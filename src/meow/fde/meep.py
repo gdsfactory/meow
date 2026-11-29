@@ -148,8 +148,11 @@ def compute_modes_meep(
 
 def _meep_geometry(structure: Structure2D, env: Environment, mp: Any) -> Any:
     """Convert a MEOW 2D structure to a MEEP geometric object."""
-    _n, material = meep_material(structure.material, env)
     geometry = structure.geometry
+    if isinstance(geometry, Polygon2D) and geometry.interiors:
+        msg = "The MEEP backend does not support polygons with interior holes."
+        raise NotImplementedError(msg)
+    _n, material = meep_material(structure.material, env)
     if isinstance(geometry, Rectangle):
         return mp.Block(
             size=mp.Vector3(
@@ -164,7 +167,11 @@ def _meep_geometry(structure: Structure2D, env: Environment, mp: Any) -> Any:
             material=material,
         )
     if isinstance(geometry, Polygon2D):
-        vertices = [mp.Vector3(float(x), float(y)) for x, y in geometry.poly]
+        ring = geometry.poly
+        if np.array_equal(ring[0], ring[-1]):
+            # remove duplicate last vertex, as MEEP automatically closes loops
+            ring = ring[:-1]
+        vertices = [mp.Vector3(float(x), float(y)) for x, y in ring]
         return mp.Prism(
             vertices=vertices,
             height=mp.inf,

@@ -96,6 +96,7 @@ from meow.gds_structures import (
     GdsExtrusionRule,
     extrude_gds,
     extrude_gdsf_component,
+    extrude_gdsf_layer_stack,
     extrude_gdspy_cell,
     extrude_gdstk_cell,
 )
@@ -108,6 +109,7 @@ from meow.geometries import (
     Geometry3D,
     Geometry3DBase,
     Polygon2D,
+    Polyhedron,
     Prism,
     Rectangle,
 )
@@ -216,6 +218,7 @@ __all__ = [
     "NDArray",
     "PassivityMethod",
     "Polygon2D",
+    "Polyhedron",
     "Prism",
     "Rectangle",
     "SampledAnisotropicMaterial",
@@ -261,6 +264,7 @@ __all__ = [
     "environment",
     "extrude_gds",
     "extrude_gdsf_component",
+    "extrude_gdsf_layer_stack",
     "extrude_gdspy_cell",
     "extrude_gdstk_cell",
     "fde",
