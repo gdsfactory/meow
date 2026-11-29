@@ -310,11 +310,23 @@ def test_z_to_bias_crosses_0():
     )
 
 
-def test_layer_stack_rejects_negative_thickness():
+def test_layer_stack_extrudes_negative_thickness_toward_lower_heights():
     component = gf.Component()
-    level = LayerLevel(layer=CORE, material="Si", zmin=2, thickness=-1)
-    with pytest.raises(ValueError, match=r"'core' has negative thickness"):
-        _extrude(component, core=level)
+    component << gf.components.rectangle((6, 6), layer=CORE)
+    structures = _extrude(
+        component,
+        core=LayerLevel(
+            layer=CORE,
+            material="Si",
+            zmin=-1,
+            thickness=-2,
+            z_to_bias=([0, 1], [0, -1]),
+        ),
+    )
+    (section,) = _cell(structures, z=3).structures_2d
+    expected = shapely.Polygon([(0, -1), (6, -1), (5, -3), (1, -3)])
+    actual = section.geometry._shapely_polygon()
+    assert actual.symmetric_difference(expected).area < 1e-6
 
 
 def main() -> None:
@@ -331,7 +343,7 @@ def main() -> None:
     test_bias_sidewall_angle_and_z_to_bias_work_together()
     test_width_to_z()
     test_z_to_bias_crosses_0()
-    test_layer_stack_rejects_negative_thickness()
+    test_layer_stack_extrudes_negative_thickness_toward_lower_heights()
 
 
 if __name__ == "__main__":

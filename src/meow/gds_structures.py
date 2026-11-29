@@ -269,9 +269,6 @@ def extrude_gdsf_layer_stack(
     structures = []
     dbu = component.layout().dbu
     for name, level in layer_stack.layers.items():
-        if level.thickness < 0:
-            msg = f"LayerStack level {name!r} has negative thickness."
-            raise ValueError(msg)
         if level.material is None or level.thickness == 0:
             continue
         source = level.layer
@@ -320,7 +317,9 @@ def _layer_profile(level: LayerLevel, name: str) -> list[tuple[float, float]]:
 
     Add any `z_to_bias` offsets to the angle-derived profile, extending the
     nearest bias offsets to missing endpoints. Add scalar `bias` uniformly
-    at every height. Return the pairs in order of increasing stack height.
+    at every height. Fraction 0 is at `zmin` and fraction 1 is at
+    `zmin + thickness`, including for downward extrusions. Return the
+    pairs in order of increasing stack height for mesh construction.
     """
     angle = level.sidewall_angle
     if not -90 < angle < 90:
@@ -363,7 +362,8 @@ def _layer_profile(level: LayerLevel, name: str) -> list[tuple[float, float]]:
     if not (np.isfinite(heights).all() and np.isfinite(offsets).all()):
         msg = f"LayerStack level {name!r} requires finite heights and bias values."
         raise ValueError(msg)
-    return list(zip(heights.tolist(), offsets.tolist(), strict=True))
+    profile = list(zip(heights.tolist(), offsets.tolist(), strict=True))
+    return profile[::-1] if level.thickness < 0 else profile
 
 
 def _extrude_layer_profile(
