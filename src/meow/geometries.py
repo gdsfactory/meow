@@ -16,7 +16,6 @@ from matplotlib.path import Path
 from pydantic import Field, model_validator
 from trimesh import Trimesh
 from trimesh.creation import extrude_polygon
-from trimesh.intersections import mesh_plane
 from trimesh.scene import Scene
 from trimesh.transformations import rotation_matrix
 
@@ -381,6 +380,10 @@ class Prism(Geometry3DBase):
         unit: float = 1e-6,
         xyz: str = "yzx",
     ) -> None:
+        if self.interiors:
+            msg = "The Lumerical backend does not support prisms with interior holes."
+            raise NotImplementedError(msg)
+
         name = token_hex(4)
 
         if xyz not in ("xyz", "yzx", "zxy"):
@@ -538,20 +541,11 @@ class Polyhedron(Geometry3DBase):
         areas = []
         sides = np.sign(mesh.vertices[:, 2] - z)
         on_plane = sides == 0
-        # At a mesh edge, trimesh includes the segment only from the
-        # positive side of the plane. Take both one-sided areas and any flat faces.
+        # An edge lying in the plane can bound the solid on either side.
+        # Build the areas for both sides and include any faces in the plane.
         directions = (1, -1) if on_plane.any() else (1,)
         for direction in directions:
-            # A slice just inside the mesh's +z boundary can intersect several
-            # triangles. Trimesh can treat nearby vertices as lying on the
-            # slice and omit some or all of those intersections. Use cached_dots
-            # to give each vertex a sign: -1 for smaller z, 0 for equal z,
-            # +1 for larger z. The signs reverse for a normal pointing in -z.
-            # Trimesh computes the intersections using the original vertices
-            # and the requested position along the propagation axis.
-            segments = mesh_plane(
-                mesh, (0, 0, direction), (0, 0, z), cached_dots=direction * sides
-            )[:, :, :2]
+            segments = _mesh_z_segments(mesh, z, direction * sides)
             if not len(segments):
                 continue
             points = segments.reshape(-1, 2)
@@ -584,6 +578,37 @@ class Polyhedron(Geometry3DBase):
             for part in shapely.get_parts(section)
             if isinstance(part, sg.Polygon) and part.area > 0
         ]
+
+
+def _mesh_z_segments(mesh: Trimesh, z: float, sides: np.ndarray) -> np.ndarray:
+    """Intersect mesh triangles with a constant-z plane from one side."""
+    faces = mesh.faces
+    face_sides = sides[faces]
+    on_plane = face_sides == 0
+    crossing = face_sides * np.roll(face_sides, -1, axis=1) < 0
+    hits = on_plane | crossing
+    # Two on-plane vertices form an edge. Count it only when the third vertex
+    # is on the requested side, so touching faces can cancel in the caller.
+    active = (hits.sum(axis=1) == 2) & (
+        (on_plane.sum(axis=1) < 2) | (face_sides > 0).any(axis=1)
+    )
+    face_ids, corners = np.nonzero(hits & active[:, None])
+    starts = faces[face_ids, corners]
+    points = mesh.vertices[starts, :2].copy()
+
+    # A known crossing only needs interpolation in z. This also works for
+    # nearly parallel edges that Trimesh's general plane intersection rejects.
+    interpolate = crossing[face_ids, corners]
+    ends = faces[face_ids[interpolate], (corners[interpolate] + 1) % 3]
+    starts = starts[interpolate]
+    # Interpolate shared edges in the same direction in both adjacent faces.
+    first = mesh.vertices[np.minimum(starts, ends)]
+    second = mesh.vertices[np.maximum(starts, ends)]
+    fraction = (z - first[:, 2]) / (second[:, 2] - first[:, 2])
+    points[interpolate] = first[:, :2] + fraction[:, None] * (
+        second[:, :2] - first[:, :2]
+    )
+    return points.reshape(-1, 2, 2)
 
 
 Geometry3D: TypeAlias = Box | Prism | Polyhedron

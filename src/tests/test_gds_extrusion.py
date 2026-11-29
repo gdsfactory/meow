@@ -598,3 +598,14 @@ def cleanup_global_state():
     # Teardown code (runs once after the last test in this file completes)
     gf.clear_cache()
     gf.gpdk.PDK.activate()  # reactivate for other tests
+
+
+def test_lumerical_rejects_prism_with_holes():
+    prism = mw.Prism(
+        poly=[[0, 0], [4, 0], [4, 4], [0, 4]],
+        interiors=[[[1, 1], [3, 1], [3, 3], [1, 3]]],
+        h_min=0,
+        h_max=1,
+    )
+    with pytest.raises(NotImplementedError, match="prisms with interior holes"):
+        prism._lumadd(object(), "Si", mesh_order=1)
