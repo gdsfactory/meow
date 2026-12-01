@@ -316,20 +316,20 @@ def plot_fields(
         msg = f"Unknown field component {component!r}; expected one of: {valid}."
         raise ValueError(msg)
 
-    mesh_y = cells[0].mesh.y
-    mesh_x = cells[0].mesh.x
-    mesh_x = mesh_x[:-1] + np.diff(mesh_x) / 2
-    i_y = np.argmin(np.abs(mesh_y - y))
+    mesh_y = cells[0].mesh.y_
+    mesh_x = cells[0].mesh.x_
+    i_y = int(np.argmin(np.abs(mesh_y - y)))
+    z_arr = np.asarray(z)
 
-    e_tot = np.zeros((len(z), len(mesh_x)), dtype=complex)
+    e_tot = np.zeros((len(z_arr), len(mesh_x)), dtype=complex)
     for mode_set, forward, backward, cell in zip(
         modes, forwards, backwards, cells, strict=False
     ):
-        ex = np.array(0 + 0j)
-        i_min = np.argmax(z >= cell.z_min)
-        i_max = np.argmax(z > cell.z_max)
-        z_ = z[i_min:] if i_max == 0 else z[i_min:i_max]
-        z_local = z_ - cell.z_min
+        mask = (z_arr >= cell.z_min) & (z_arr <= cell.z_max)
+        if not np.any(mask):
+            continue
+        z_local = z_arr[mask] - cell.z_min
+        ex = jnp.zeros((len(mesh_x), int(np.count_nonzero(mask))), dtype=complex)
         for mode, fwd, bwd in zip(mode_set, forward, backward, strict=False):
             e_slice = getattr(mode, component)[:, i_y]
             ex += jnp.outer(
@@ -340,10 +340,7 @@ def plot_fields(
                 jnp.exp(-2j * np.pi * mode.neff / mode.env.wl * z_local),
             )
 
-        if i_max == 0:
-            e_tot[i_min:] = ex.T
-        else:
-            e_tot[i_min:i_max] = ex.T
+        e_tot[mask] = np.asarray(ex).T
 
     return e_tot, mesh_x
 
