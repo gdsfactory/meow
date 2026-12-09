@@ -79,6 +79,26 @@ def test_cell_visualization_no_vacuum():
     ax.set_title("test_cell_visualization_no_vacuum")
 
 
+def test_cell_colorbar_with_repeated_material():
+    silicon = test_structures[0]
+    nitride = mw.Structure(geometry=silicon.geometry, material=mw.silicon_nitride)
+    cell = mw.Cell(
+        structures=[silicon, silicon, nitride], z_min=0, z_max=0, mesh=test_cell.mesh
+    )
+    fig, ax = plt.subplots()
+    mw.visualize(cell, show=show, ax=ax)
+    colorbar = fig.axes[-1]
+    ticks = dict(
+        zip(
+            (label.get_text() for label in colorbar.get_yticklabels()),
+            colorbar.get_yticks(),
+            strict=True,
+        )
+    )
+    low, high = colorbar.get_ylim()
+    assert low < ticks[mw.silicon_nitride.name] < high
+
+
 def test_cell_visualization_zero_thickness():
     """Test cell visualization when there are structures with zero thickness."""
     structures = [

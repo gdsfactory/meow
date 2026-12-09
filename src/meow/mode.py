@@ -260,8 +260,11 @@ class Mode(BaseModel):
         # draw structure boundaries
         if draw_structure_boundaries:
             for structure2d in self.cs.structures:
-                boundary = structure2d.geometry._shapely_polygon().exterior
-                plt.plot(*boundary.xy, color=structure_boundaries_color, linewidth=1)
+                polygon = structure2d.geometry._shapely_polygon()
+                for boundary in (polygon.exterior, *polygon.interiors):
+                    plt.plot(
+                        *boundary.xy, color=structure_boundaries_color, linewidth=1
+                    )
 
         # plot mode image then contours
 

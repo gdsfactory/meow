@@ -57,9 +57,9 @@ class Cell(BaseModel):
     def materials(self) -> dict[Material, int]:
         """A mapping of the materials in the cell to their indices."""
         materials = {}
-        for i, structure in enumerate(sort_structures(self.structures), start=1):
+        for structure in sort_structures(self.structures):
             if structure.material not in materials:
-                materials[structure.material] = i
+                materials[structure.material] = len(materials) + 1
         return materials
 
     @cached_property

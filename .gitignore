@@ -26,7 +26,6 @@
 .scrapy
 .spyderproject
 .spyproject
-.venv
 .webassets-cache
 MANIFEST
 celerybeat-schedule
@@ -46,14 +45,17 @@ pip-log.txt
 uv.lock
 
 # folders
-.claude/
+.claude
+.codex
 .eggs/
+.ruff_cache
 .hypothesis/
 .ipynb_checkpoints/
 .mypy_cache/
 .nox/
 .pytest_cache/
 .tox/
+.venv/
 .vscode/
 ENV/
 __pycache__/
@@ -86,3 +88,7 @@ venv/
 wheelhouse/
 wheels/
 failed/
+
+# other environment folders used to test different package versions
+.*venv
+.venv*

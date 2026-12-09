@@ -181,6 +181,14 @@ def test_meep_geometry_supports_polygons(monkeypatch: pytest.MonkeyPatch):
     assert len(geometry.vertices) == 3
     assert geometry.height == np.inf
 
+    holed_polygon = mw.Polygon2D(
+        poly=[[0, 0], [4, 0], [4, 4], [0, 4]],
+        interiors=[[[1, 1], [3, 1], [3, 3], [1, 3]]],
+    )
+    holed_structure = mw.Structure(material=mw.silicon, geometry=holed_polygon)
+    with pytest.raises(NotImplementedError, match="polygons with interior holes"):
+        _meep_geometry(holed_structure, mw.Environment(), fake_meep)
+
 
 def test_compute_modes_tidy3d_honors_post_process():
     expected = []
