@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import numpy as np
 import shapely
@@ -11,7 +11,7 @@ from pydantic import Field, PrivateAttr
 from shapely.ops import unary_union
 
 from meow._colorbar import MaterialIndexLocator, colorbar_axes
-from meow.arrays import ComplexArray2D, IntArray2D
+from meow.arrays import ComplexArray2D, FloatArray1D, IntArray2D
 from meow.base_model import BaseModel, cached_property
 from meow.cell import (
     Cell,
@@ -21,7 +21,7 @@ from meow.cell import (
 )
 from meow.environment import Environment
 from meow.materials import ComponentType, Material, SpatiallyVaryingMaterial
-from meow.mesh import Mesh2D
+from meow.mesh import Mesh2D, _absorber_boxes, _draw_absorbers, _draw_mesh, _draw_pml
 from meow.structures import Structure2D
 
 
@@ -112,6 +112,11 @@ class CrossSection(BaseModel):
                 self.mesh.Y_full[mask],
                 self.z,
             )
+
+        n_full = _apply_absorbing_boundaries(
+            n_full, self.mesh, self.mesh.x_full, self.mesh.y_full
+        )
+
         self._n_full_cache[component] = n_full
         return n_full
 
@@ -193,14 +198,20 @@ class CrossSection(BaseModel):
             z=self.z,
         )
 
-    def _visualize(
+    def _visualize(  # noqa: PLR0915 # can't fit this in 50 statements
         self,
         *,
         ax: Any = None,
         n_cmap: Any = None,
         cbar: bool = True,
+        draw_pml: bool = True,
+        draw_absorbers: bool = True,
+        draw_mesh: bool = False,
+        mesh_draw_option: str = "primal",
+        mesh_linewidth: float = 0.5,
         show: bool = True,
         index_component: ComponentType = "x",
+        index_part: Literal["real", "imag"] = "real",
         **ignored: Any,
     ) -> None:
         import matplotlib.pyplot as plt  # fmt: skip
@@ -215,15 +226,32 @@ class CrossSection(BaseModel):
             plt.sca(ax)
         else:
             ax = plt.gca()
-        n_full = np.real(self.n_full(component=index_component)).copy()
-        n_full[0, 0] = 1.0
+        n_full = self.n_full(component=index_component)
+        if index_part == "real":
+            n_full = np.real(n_full)
+        elif index_part == "imag":
+            n_full = np.imag(n_full)
+        else:
+            msg = f"Invalid index_part: {index_part}. Must be 'real' or 'imag'."
+            raise ValueError(msg)
+
+        # X_full, Y_full, and n_full all have the same shape, so shading mode
+        # default 'auto' becomes 'nearest': each grind point has cell centered
+        # on it, extending halfway to next cell
         plt.pcolormesh(self.mesh.X_full, self.mesh.Y_full, n_full, cmap=n_cmap)
+
+        if draw_pml and self.mesh.num_pml != (0, 0):
+            _draw_pml(ax, mesh=self.mesh)
+        if draw_absorbers:
+            _draw_absorbers(ax, _absorber_boxes(self.mesh))
+
         plt.axis("scaled")
-        if not debug_grid:
+        if draw_mesh:
+            _draw_mesh(ax, self.mesh, mesh_draw_option, linewidth=mesh_linewidth)
+        elif not debug_grid:
             plt.grid(visible=True)
         else:
-            dx = self.mesh.dx
-            dy = self.mesh.dy
+            dx, dy = self.mesh.dx, self.mesh.dy
             x_ticks = np.sort(np.unique(self.mesh.X_full.ravel()))[::2]
             y_ticks = np.sort(np.unique(self.mesh.Y_full.ravel()))[::2]
             plt.xticks(x_ticks - 0.25 * dx, ["" for _ in x_ticks - 0.25 * dx])
@@ -236,17 +264,22 @@ class CrossSection(BaseModel):
             )
             plt.grid(visible=True, which="major", ls="-")
             plt.grid(visible=True, which="minor", ls=":")
+
+        plt.xlim(self.mesh.x[0], self.mesh.x_[-1])
+        plt.ylim(self.mesh.y[0], self.mesh.y_[-1])
+
         if cbar:
             _cbar = plt.colorbar(cax=colorbar_axes(ax))
             # Ticks are chosen at draw time, once the bar's height is known, so
             # the bar always fits the labels. With only constant materials,
             # tick each material's index; a spatially varying material yields a
             # continuum of indices, so use round, evenly spaced values instead.
-            if any(_is_spatially_varying(m) for m in self.materials):
-                _cbar.locator = MaxNLocator(nbins="auto")
-            else:
+            values = np.unique(n_full)
+            if values.size <= 8:
                 _cbar.locator = MaterialIndexLocator(np.unique(n_full))
                 _cbar.formatter = FormatStrFormatter("%.3f")
+            else:
+                _cbar.locator = MaxNLocator(nbins="auto")
             _cbar.update_ticks()
             plt.sca(ax)
         if show:
@@ -362,6 +395,42 @@ def _dual_cell_bounds(
     return x_lo, x_hi, y_lo, y_hi
 
 
+def _apply_absorbing_boundaries(
+    n: ComplexArray2D,
+    mesh: Mesh2D,
+    x: FloatArray1D,
+    y: FloatArray1D,
+) -> ComplexArray2D:
+    """Applies absorbing boundaries of `mesh` to `n` array.
+
+    `x` and `y` are 1d arrays that specify the coordinates of points in `n`. It should
+    be the case that `n.shape` is `(len(x), len(y))`. These should be either
+    `mesh.x`, `mesh.x_`, or `mesh.x_full` for `x`, and similarly `mesh.y`, `mesh.y_`,
+    or `mesh.y_full` for `y`.
+
+    Args:
+        n (ComplexArray2D): refractive index array to apply absorbing boudaries to.
+        mesh (Mesh2D): mesh containing the absorbing boundary definitions.
+        x (FloatArray1D): x-coordinates of the points in `n`.
+        y (FloatArray1D): y-coordinates of the points in `n`.
+
+    Returns:
+        ComplexArray2D: refractive index array with extinction coefficients from
+        absorbing boundaries added.
+    """
+    # Yee components have different sample endpoints but share the mesh boundaries.
+    for boundary, distance_from_edge in [
+        (mesh._absorber_left, (x - mesh.x[0])[:, None]),
+        (mesh._absorber_right, (mesh.x[-1] - x)[:, None]),
+        (mesh._absorber_top, (mesh.y[-1] - y)[None, :]),
+        (mesh._absorber_bottom, (y - mesh.y[0])[None, :]),
+    ]:
+        if boundary is not None:
+            n = n + 1j * boundary.extinction_coef(distance_from_edge=distance_from_edge)
+
+    return n
+
+
 def _compute_smoothed_n(  # noqa: PLR0915
     mesh: Mesh2D,
     m_full: IntArray2D,
@@ -399,7 +468,9 @@ def _compute_smoothed_n(  # noqa: PLR0915
     )
 
     if not np.any(is_interface):
-        return np.sqrt(eps)
+        n = np.sqrt(eps)
+        n = _apply_absorbing_boundaries(n, mesh, mesh.x_full[si], mesh.y_full[sj])
+        return n
 
     # Compute dual cell bounds for this component
     x_lo, x_hi, y_lo, y_hi = _dual_cell_bounds(mesh, component)
@@ -511,7 +582,9 @@ def _compute_smoothed_n(  # noqa: PLR0915
     # Write back smoothed values
     eps[ii, jj] = eps_eff
 
-    return np.sqrt(eps)
+    n = np.sqrt(eps)
+    n = _apply_absorbing_boundaries(n, mesh, mesh.x_full[si], mesh.y_full[sj])
+    return n
 
 
 def _build_eps(
@@ -581,7 +654,9 @@ def _compute_winner_takes_all_n(
 
     if not np.any(is_interface):
         eps, _ = _build_eps(mesh, m_comp, materials, env, component, z)
-        return np.sqrt(eps)
+        n = np.sqrt(eps)
+        n = _apply_absorbing_boundaries(n, mesh, mesh.x_full[si], mesh.y_full[sj])
+        return n
 
     # Compute dual cell bounds and interface pixel indices
     x_lo, x_hi, y_lo, y_hi = _dual_cell_bounds(mesh, component)
@@ -636,7 +711,9 @@ def _compute_winner_takes_all_n(
     m_comp = m_comp.copy()
     m_comp[ii, jj] = best_idx
     eps, _ = _build_eps(mesh, m_comp, materials, env, component, z)
-    return np.sqrt(eps)
+    n = np.sqrt(eps)
+    n = _apply_absorbing_boundaries(n, mesh, mesh.x_full[si], mesh.y_full[sj])
+    return n
 
 
 def _effective_material_polygons(
