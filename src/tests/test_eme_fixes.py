@@ -110,3 +110,58 @@ def test_plot_fields_applies_backward_component_signs() -> None:
     assert np.allclose(hx, -1.0)
     assert np.allclose(ez, -1.0)
     assert np.allclose(hz, 1.0)
+
+
+def test_plot_fields_handles_z_subsets_and_upper_y_edge() -> None:
+    from mode_data import MODE_DATA
+
+    reference = Mode.model_validate(MODE_DATA)
+    ones = np.ones_like(reference.Ex)
+    mode0 = reference.model_copy(update={"neff": 0.0, "Ex": ones})
+    mode1 = reference.model_copy(update={"neff": 0.0, "Ex": 5.0 * ones})
+    cell0 = Cell(structures=[], mesh=reference.mesh, z_min=0.0, z_max=1.0)
+    cell1 = Cell(structures=[], mesh=reference.mesh, z_min=1.0, z_max=2.0)
+
+    # z restricted to the first cell must not be overwritten by the second cell
+    ex_cell0, _ = eme_propagation.plot_fields(
+        modes=[[mode0], [mode1]],
+        cells=[cell0, cell1],
+        forwards=[np.array([1.0]), np.array([1.0])],
+        backwards=[np.array([0.0]), np.array([0.0])],
+        y=0.0,
+        z=np.linspace(0.1, 0.9, 5),
+    )
+    assert np.allclose(ex_cell0, 1.0)
+
+    # z restricted to the second cell must not be overwritten by the first cell
+    ex_cell1, _ = eme_propagation.plot_fields(
+        modes=[[mode0], [mode1]],
+        cells=[cell0, cell1],
+        forwards=[np.array([1.0]), np.array([1.0])],
+        backwards=[np.array([0.0]), np.array([0.0])],
+        y=0.0,
+        z=np.linspace(1.1, 1.9, 5),
+    )
+    assert np.allclose(ex_cell1, 5.0)
+
+    # z entirely outside the cell range should remain zero
+    ex_outside, _ = eme_propagation.plot_fields(
+        modes=[[mode0]],
+        cells=[cell0],
+        forwards=[np.array([1.0])],
+        backwards=[np.array([0.0])],
+        y=0.0,
+        z=np.linspace(1.5, 2.0, 5),
+    )
+    assert np.allclose(ex_outside, 0.0)
+
+    # y at the upper mesh boundary should index the last cell-centered y slice
+    ex_top, _ = eme_propagation.plot_fields(
+        modes=[[mode0]],
+        cells=[cell0],
+        forwards=[np.array([1.0])],
+        backwards=[np.array([0.0])],
+        y=float(reference.mesh.y[-1]),
+        z=np.array([0.5]),
+    )
+    assert np.allclose(ex_top, 1.0)
