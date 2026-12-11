@@ -1,4 +1,4 @@
-# MEOW (0.15.0)
+# MEOW (0.16.0)
 
 > **M**odeling of **E**igenmodes and **O**verlaps in **W**aveguides
 
