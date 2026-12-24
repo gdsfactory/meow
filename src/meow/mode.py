@@ -14,6 +14,7 @@ import numpy as np
 from matplotlib import colors
 from matplotlib.axes import Axes
 from pydantic import Field
+from scipy.constants import c as c0
 from scipy.constants import epsilon_0 as eps0
 from scipy.constants import mu_0 as mu0
 
@@ -73,6 +74,11 @@ class Mode(BaseModel):
     def te_fraction(self) -> float:
         """The TE polarization fraction of the mode."""
         return te_fraction(self)
+
+    @property
+    def group_index(self) -> float:
+        """The group index of the mode, see [`group_index`][meow.mode.group_index]."""
+        return group_index(self)
 
     @cached_property
     def _pointing(self) -> tuple[ComplexArray2D, ComplexArray2D, ComplexArray2D]:
@@ -589,6 +595,53 @@ def normalize(mode: Mode, inner_product: Callable) -> Mode:
     )
 
 
+def _cell_areas(
+    mode: Mode, component: Literal["Ex", "Ey", "Ez", "Hx", "Hy", "Hz"]
+) -> FloatArray2D:
+    """Area of the mesh cell around each sample of a field component.
+
+    The components are sampled at different Yee locations, so on a non-uniform mesh
+    each of them has its own set of areas. If the mode was interpolated, all of its
+    components live at the location it was interpolated to.
+    """
+    location = _canonical_interpolation(mode.interpolation or component)
+    dx, dy = mode.mesh.dx, mode.mesh.dy
+    wx = dx if location in ("Ex", "Hz") else _dual_steps(dx)
+    wy = dy if location in ("Ey", "Hz") else _dual_steps(dy)
+    return np.outer(wx, wy)
+
+
+def _dual_steps(d: np.ndarray) -> np.ndarray:
+    """Steps around the mesh lines (all but the last one), given the steps between."""
+    return 0.5 * np.concatenate([d[:1], d[1:] + d[:-1]])
+
+
+def _electric_energy_per_cell(mode: Mode) -> FloatArray2D:
+    """Electric energy in each mesh cell."""
+    return np.real(
+        0.5
+        * eps0
+        * (
+            mode.cs.nx**2 * np.abs(mode.Ex) ** 2 * _cell_areas(mode, "Ex")
+            + mode.cs.ny**2 * np.abs(mode.Ey) ** 2 * _cell_areas(mode, "Ey")
+            + mode.cs.nz**2 * np.abs(mode.Ez) ** 2 * _cell_areas(mode, "Ez")
+        )
+    )
+
+
+def _magnetic_energy_per_cell(mode: Mode) -> FloatArray2D:
+    """Magnetic energy in each mesh cell."""
+    return (
+        0.5
+        * mu0
+        * (
+            np.abs(mode.Hx) ** 2 * _cell_areas(mode, "Hx")
+            + np.abs(mode.Hy) ** 2 * _cell_areas(mode, "Hy")
+            + np.abs(mode.Hz) ** 2 * _cell_areas(mode, "Hz")
+        )
+    )
+
+
 def electric_energy_density(
     mode: Mode,
 ) -> np.ndarray[tuple[int, int], np.dtype[np.float64]]:
@@ -619,9 +672,9 @@ def electric_energy(mode: Mode) -> float:
         mode: the mode to compute the electric energy of.
 
     Returns:
-        The total electric energy summed over the cross section.
+        The electric energy density integrated over the cross section (in μm²).
     """
-    return electric_energy_density(mode).sum()
+    return float(_electric_energy_per_cell(mode).sum())
 
 
 def magnetic_energy_density(
@@ -647,9 +700,9 @@ def magnetic_energy(mode: Mode) -> float:
         mode: the mode to compute the magnetic energy of.
 
     Returns:
-        The total magnetic energy summed over the cross section.
+        The magnetic energy density integrated over the cross section (in μm²).
     """
-    return magnetic_energy_density(mode).sum()
+    return float(_magnetic_energy_per_cell(mode).sum())
 
 
 def energy_density(mode: Mode) -> np.ndarray[tuple[int, int], np.dtype[np.float64]]:
@@ -671,9 +724,9 @@ def energy(mode: Mode) -> float:
         mode: the mode to compute the energy of.
 
     Returns:
-        The total energy summed over the cross section.
+        The total energy density integrated over the cross section (in μm²).
     """
-    return energy_density(mode).sum()
+    return electric_energy(mode) + magnetic_energy(mode)
 
 
 def normalize_energy(mode: Mode) -> Mode:
@@ -701,28 +754,21 @@ def normalize_energy(mode: Mode) -> Mode:
 
 
 def pml_fraction(mode: Mode) -> float:
-    """Fraction of energy density in the PML region.
+    """Fraction of the energy in the PML region.
 
     Args:
         mode: the mode to evaluate.
 
     Returns:
-        The fraction of total energy density located in the PML region (0.0 to 1.0).
+        The fraction of the total energy located in the PML region (0.0 to 1.0).
     """
     numx, numy = mode.mesh.num_pml
     if numx == numy == 0:
         return 0.0
-    ed = energy_density(mode)
-    m, n = ed.shape
-    lft = ed[:numx, :]
-    rgt = ed[m - numx :, :]
-    top = ed[numx : m - numx, :numy]
-    btm = ed[numx : m - numx, n - numy :]
-    rest = ed[numx : m - numx, numy : n - numy]
-    pml_sum = lft.sum() + rgt.sum() + top.sum() + btm.sum()
-    total = pml_sum + rest.sum()
-    # probably propper integration considering
-    # the size of the mesh cells would be better here
+    cell_energy = _electric_energy_per_cell(mode) + _magnetic_energy_per_cell(mode)
+    m, n = cell_energy.shape
+    total = cell_energy.sum()
+    pml_sum = total - cell_energy[numx : m - numx, numy : n - numy].sum()
     return float(pml_sum / total) if total > 0 else 1.0
 
 
@@ -765,9 +811,124 @@ def te_fraction(mode: Mode) -> float:
         The TE fraction (0.0 for pure TM, 1.0 for pure TE).
     """
     epsx = np.real(mode.cs.nx**2)
-    e = np.sum(0.5 * eps0 * epsx * np.abs(mode.Ex) ** 2)
-    h = np.sum(0.5 * mu0 * np.abs(mode.Hx) ** 2)
+    e = np.sum(0.5 * eps0 * epsx * np.abs(mode.Ex) ** 2 * _cell_areas(mode, "Ex"))
+    h = np.sum(0.5 * mu0 * np.abs(mode.Hx) ** 2 * _cell_areas(mode, "Hx"))
     return float(e / (e + h))
+
+
+def group_index(mode: Mode, *, wl_step: float = 1e-3) -> float:
+    r"""The group index of the `Mode`.
+
+    The group index is calculated from the fields of the mode, so no additional mode
+    simulations are needed. Perturbing the frequency in Maxwell's equations gives
+
+    $$
+    n_g = c \frac{d\beta}{d\omega} = c \frac{
+        \int \frac{d(\omega\epsilon)}{d\omega} (E_x^2 + E_y^2 - E_z^2)
+        + \mu_0 (H_x^2 + H_y^2 - H_z^2) dA
+    }{2 \int (E_x H_y - E_y H_x) dA},
+    $$
+
+    which for a lossless mode is the ratio between its energy and its power flow.
+    Material dispersion is included by evaluating the refractive index of the cross
+    section at two neighboring wavelengths.
+
+    Args:
+        mode: the mode to compute the group index of.
+        wl_step: wavelength step (in μm) in both directions used for the material
+            dispersion.
+
+    Returns:
+        The group index. For bends it is, like neff, defined at the bend radius.
+
+    Raises:
+        ValueError: If the mode was interpolated to a single Yee location.
+        NotImplementedError: If the mode propagates at an angle.
+
+    Notes:
+        The coordinate stretching in the PML is not taken into account, so the result
+        is only accurate for modes with negligible energy in the PML.
+
+        Bends are evaluated as described by ``Mesh2D``, which is what the default
+        (tidy3d) backend solves. The EigenLight backend currently interprets
+        ``bend_axis`` differently, so its bent modes are not supported here.
+    """
+    if mode.interpolation:
+        msg = "Cannot calculate the group index of an interpolated mode."
+        raise ValueError(msg)
+    if mode.mesh.angle_theta != 0:
+        msg = "The group index of angled modes (angle_theta != 0) is not supported."
+        raise NotImplementedError(msg)
+
+    cs, wl = mode.cs, mode.env.wl
+    cs_lo, cs_hi = (
+        CrossSection(
+            structures=cs.structures,
+            mesh=cs.mesh,
+            env=mode.env.model_copy(update={"wl": wl_}),
+            subpixel_smoothing=cs.subpixel_smoothing,
+            z=cs.z,
+        )
+        for wl_ in (wl - wl_step, wl + wl_step)
+    )
+    k_lo, k_hi = 1 / cs_lo.env.wl, 1 / cs_hi.env.wl
+
+    def dispersive_eps(axis: Literal["nx", "ny", "nz"]) -> ComplexArray2D:
+        """d(omega * eps) / d(omega)."""
+        eps_lo, eps_hi = getattr(cs_lo, axis) ** 2, getattr(cs_hi, axis) ** 2
+        return (k_lo * eps_lo - k_hi * eps_hi) / (k_lo - k_hi)
+
+    def integral(
+        component: Literal["Ex", "Ey", "Ez", "Hx", "Hy", "Hz"], integrand: np.ndarray
+    ) -> complex:
+        return complex(np.sum(integrand * _cell_areas(mode, component)))
+
+    stretch_e, stretch_h = _bend_stretch(mode.mesh)
+
+    def electric(
+        epsx: ComplexArray2D, epsy: ComplexArray2D, epsz: ComplexArray2D
+    ) -> complex:
+        return eps0 * (
+            integral("Ex", stretch_e * epsx * mode.Ex**2)
+            + integral("Ey", stretch_e * epsy * mode.Ey**2)
+            - integral("Ez", stretch_e * epsz * mode.Ez**2)
+        )
+
+    we = electric(cs.nx**2, cs.ny**2, cs.nz**2)
+    we_dispersive = electric(*(dispersive_eps(axis) for axis in ("nx", "ny", "nz")))
+    wm = mu0 * (
+        integral("Hx", stretch_h * mode.Hx**2)
+        + integral("Hy", stretch_h * mode.Hy**2)
+        - integral("Hz", stretch_h * mode.Hz**2)
+    )
+    # Hy and Hx live at the same Yee locations as Ex and Ey respectively.
+    power = integral("Ex", mode.Ex * mode.Hy) - integral("Ey", mode.Ey * mode.Hx)
+
+    # The electric and magnetic terms of a mode are equal (without dispersion). Any
+    # difference is due to the units of E relative to H, which depend on the backend.
+    # Dividing it out makes the result independent of those units.
+    h_scale = np.sqrt(wm / we)
+    numerator = we_dispersive * h_scale + wm / h_scale
+    return float(np.real(c0 * numerator / (2 * power)))
+
+
+def _bend_stretch(mesh: Mesh2D) -> tuple[np.ndarray | float, np.ndarray | float]:
+    """Path length relative to the path at the bend radius, for the E and H fields.
+
+    The default (tidy3d) backend evaluates the bend at the mesh lines for all
+    E-components and at the cell centers for all H-components. The same is done here to
+    stay consistent with the neff it returns.
+    """
+    if not np.isfinite(mesh.bend_radius):
+        return 1.0, 1.0
+    if mesh.bend_axis == 1:
+        coords, axis = (mesh.x[:-1, None], mesh.x_[:, None]), 0
+    else:
+        coords, axis = (mesh.y[None, :-1], mesh.y_[None, :]), 1
+    stretch_e, stretch_h = (
+        1 + (u - mesh.plane_center[axis]) / mesh.bend_radius for u in coords
+    )
+    return stretch_e, stretch_h
 
 
 def _average(
